@@ -1,4 +1,5 @@
 import html
+import inspect
 import json
 import math
 
@@ -85,6 +86,14 @@ CSS = """
 .ready{background:#0f1b35;border:1px solid var(--blue);border-radius:12px;padding:14px 16px;margin:0 0 10px;}
 .rt2{font-size:14px;letter-spacing:.12em;font-weight:700;color:var(--blue-soft);margin-bottom:2px;}
 .rg{font-size:11px;letter-spacing:.1em;color:var(--muted);text-transform:uppercase;margin:14px 0 2px;}
+.st-key-calc_btn button{background:var(--blue);border:1px solid var(--blue);color:#fff;border-radius:8px;min-height:3rem;}
+.st-key-calc_btn button p{color:#fff;font-weight:700;font-size:15px;letter-spacing:.08em;}
+.st-key-calc_btn button:hover{filter:brightness(1.15);border-color:var(--blue-soft);color:#fff;}
+.st-key-clear_btn button{background:transparent;border:1px solid var(--muted);color:var(--text);border-radius:8px;min-height:3rem;}
+.st-key-clear_btn button p{color:var(--text);font-weight:600;font-size:15px;letter-spacing:.08em;}
+.st-key-clear_btn button:hover{border-color:var(--blue-soft);background:rgba(110,168,255,.08);}
+.st-key-clear_btn button:hover p{color:var(--blue-soft);}
+.st-key-calc_btn button:focus-visible,.st-key-clear_btn button:focus-visible{outline:2px solid var(--text);outline-offset:2px;}
 """
 st.markdown("<style>" + CSS + "</style>", unsafe_allow_html=True)
 
@@ -221,12 +230,287 @@ def render_copy_buttons(summary, qty):
         components.html(page, height=52)
 
 
+def stretch_kwargs():
+    """Full-width button. width='stretch' replaces the deprecated use_container_width=True."""
+    if "width" in inspect.signature(st.button).parameters:
+        return {"width": "stretch"}
+    return {"use_container_width": True}
+
+
+def clear_trade():
+    """on_click callback: callbacks run before the widgets are rebuilt, so their keys can be reset.
+
+    Clears the trade-specific inputs and the stored results. Account balance, risk %, market,
+    platform, leverage, margin mode, fees, order-size rules, margin settings and the target
+    count / price-or-R:R choice are left alone.
+    """
+    ss = st.session_state
+    ss[f"pair_{ss.get('market', '1')}"] = ""
+    ss["entry"] = ""
+    ss["stop"] = ""
+    ss["direction"] = "Auto"
+    for i in (1, 2, 3):
+        ss[f"tp{i}_price"] = ""
+        ss[f"tp{i}_rr"] = None
+    for n_targets, shares in ((2, (50.0, 50.0)), (3, (40.0, 30.0, 30.0))):
+        for i in range(1, n_targets):
+            ss[f"tp{i}_pct_{n_targets}"] = shares[i - 1]
+    ss["calc"] = None
+    ss["calc_issue"] = None
+
+
+def render_results(S):
+    """Draw the results from a stored snapshot only, never from the current inputs."""
+    global ccy
+    ccy = S["ccy"]
+    r = S["r"]
+    market_key = S["market_key"]
+    platform = S["platform"]
+    is_spot = S["is_spot"]
+    uses_leverage = S["uses_leverage"]
+    leverage = S["leverage"]
+    margin_mode = S["margin_mode"]
+    qty_step = S["qty_step"]
+    unit_label = S["unit_label"]
+    pair_label = S["pair_label"]
+    dp = S["dp"]
+    entry = S["entry"]
+    stop = S["stop"]
+    balance = S["balance"]
+    risk_pct = S["risk_pct"]
+    daily_limit = S["daily_limit"]
+    loss_today = S["loss_today"]
+    supplied = S["avail_supplied"]
+    summary = S["summary"]
+    qty_plain = S["qty_plain"]
+    qty_txt = format_quantity(r["size"], qty_step, unit_label)
+    tag = "long" if r["direction"] == "LONG" else "short"
+    loss_pct = r["actual_loss"] / balance * 100
+
+    # ---- summary cards ----
+    st.markdown(
+        "<div class='grid'>"
+        + mcard("Position Quantity", qty_txt, esc(r["direction"]), "calc", emph=True)
+        + mcard("Required Margin", money(r["initial_margin"]),
+                f"funds required {money(r['funds_required'])}")
+        + mcard("Position Notional", money(r["notional"]))
+        + mcard("Actual Risk", signed(-r["actual_loss"]), f"{loss_pct:.2f}% of account", "neg")
+        + mcard("Expected Net Profit", signed(r["net_profit"]), "all targets hit",
+                tone_of(r["net_profit"]))
+        + mcard("Net RR", format_rr(r["net_rr"]), f"gross {format_rr(r['gross_rr'])}")
+        + "</div>", unsafe_allow_html=True)
+
+    if r["planned_risk"] - r["dollar_risk"] > 0.005:
+        st.info(f"Risk reduced from {money(r['planned_risk'])} to "
+                f"{money(r['dollar_risk'])} by: " + "; ".join(r["capped_by"]) + ".")
+    if r["margin_status"] == "insufficient":
+        st.error(r["margin_note"])
+    elif r["margin_status"] in ("capped", "over"):
+        st.warning(r["margin_note"])
+
+    # ---- A. trade overview ----
+    sec("Trade overview")
+    hero_text = (f"This is the calculated {esc(unit_label)} quantity to enter in the "
+                 "trading terminal." if market_key == "6"
+                 else f"This is the calculated size ({esc(unit_label)}) to enter in the "
+                      "trading terminal.")
+    st.markdown(f"<div class='hero'><div class='hl'>Quantity to enter</div>"
+                f"<div class='hv'>{esc(qty_txt)}</div><div class='hs'>{hero_text}</div></div>",
+                unsafe_allow_html=True)
+    overview = (row("Trading pair", esc(pair_label))
+                + row("Direction", f"<span class='tag {tag}'>{r['direction']}</span>"))
+    if uses_leverage:
+        overview += row("Leverage", f"{leverage:g}×")
+        if market_key == "6":
+            overview += row("Margin mode", margin_mode.capitalize())
+    elif is_spot:
+        overview += row("Leverage", "None (spot)")
+    overview += (row("Final position quantity", esc(qty_txt), "calc")
+                 + row("Position notional", money(r["notional"]))
+                 + row("Required initial margin", money(r["initial_margin"])))
+    st.markdown(card(overview), unsafe_allow_html=True)
+
+    # ---- B. margin and capital ----
+    sec("Margin &amp; capital requirement")
+    status_text, status_tone = {
+        "ok": ("Feasible", "pos"),
+        "capped": ("Size reduced to fit margin", "warnc"),
+        "insufficient": ("Not feasible", "neg"),
+        "over": ("Exceeds available margin", "neg"),
+    }[r["margin_status"]]
+    capital = (row("Position notional", money(r["notional"]))
+               + row("Initial margin required", money(r["initial_margin"]))
+               + row("Estimated opening fee", money(r["entry_fee"]))
+               + row("Estimated total funds required", money(r["funds_required"]), "calc")
+               + row("Available margin" + ("" if supplied else " (account balance)"),
+                     money(r["available_margin"]))
+               + row("Margin feasibility", status_text, status_tone))
+    st.markdown(card(capital), unsafe_allow_html=True)
+    limiting = ("Risk-based quantity: "
+                f"<b>{format_quantity(r['risk_based_size'], qty_step, unit_label)}</b> · "
+                "Margin-based quantity: <b>"
+                + (format_quantity(r["margin_based_size"], qty_step, unit_label)
+                   if r["margin_based_size"] is not None else "n/a")
+                + f"</b> · Final: <b>{esc(qty_txt)}</b>")
+    note(limiting)
+    note("<b>Initial margin:</b> estimated capital required to support the position at "
+         "your selected leverage.<br><b>Estimated funds required:</b> initial margin plus "
+         "estimated opening fee. This is not necessarily the exact amount the exchange "
+         "will reserve.")
+    with st.expander("What do these terms mean?"):
+        st.markdown(
+            "- **Account balance:** funds available in the trading account.\n"
+            "- **Position notional:** total market exposure (quantity × entry price).\n"
+            "- **Initial margin:** capital allocated to support the position "
+            "(notional ÷ leverage).\n"
+            "- **Opening fee:** estimated cost of opening the position.\n"
+            "- **Estimated funds required:** initial margin plus opening fee.\n\n"
+            "Margin is not the position size. Enter the quantity shown above, not the "
+            "margin, unless the terminal field asks for margin.")
+
+    # ---- C. entry and exit levels ----
+    sec("Entry &amp; exit levels")
+    levels = (row("Direction", f"<span class='tag {tag}'>{r['direction']}</span>")
+              + row("Planned entry", fmt_price(entry, dp))
+              + row("Stop-loss", fmt_price(stop, dp), "neg"))
+    for i, s in enumerate(r["stages"], 1):
+        levels += row(
+            f"TP{i}<br><small>requested {s['req_pct']:g}% | actual {s['actual_pct']:.1f}% = "
+            f"{format_quantity(s['size'], qty_step, unit_label)}</small>",
+            fmt_price(s["price"], dp), "pos")
+    st.markdown(card(levels), unsafe_allow_html=True)
+    shifts = [f"TP{i} {s['req_pct']:g}% to {s['actual_pct']:.1f}%"
+              for i, s in enumerate(r["stages"], 1)
+              if r["size"] > 0 and abs(s["actual_pct"] - s["req_pct"]) > 5]
+    if shifts:
+        st.warning("Quantity rounding changed your TP split: " + "; ".join(shifts) + ".")
+
+    # ---- D. risk and reward ----
+    sec("Risk &amp; reward analysis")
+    risk_rows = (row("Planned risk", money(r["dollar_risk"]))
+                 + row("Actual estimated stop-loss loss", signed(-r["actual_loss"]), "neg")
+                 + row("Expected gross profit", signed(r["gross_profit"]),
+                       tone_of(r["gross_profit"]))
+                 + row("Expected net profit", signed(r["net_profit"]), tone_of(r["net_profit"]))
+                 + row("Price-based RR", format_rr(r["price_rr"]))
+                 + row("Gross RR", format_rr(r["gross_rr"]))
+                 + row("Net RR", format_rr(r["net_rr"]), "calc"))
+    st.markdown(card(risk_rows), unsafe_allow_html=True)
+    target_rows = "".join(
+        row(f"TP{i}<br><small>{s['r']:.2f}R gross | {s['net_r']:.2f}R net</small>",
+            signed(s["profit"]), tone_of(s["profit"]))
+        for i, s in enumerate(r["stages"], 1))
+    st.markdown(card("<div class='rhead'>Each target (net of fees)</div>" + target_rows),
+                unsafe_allow_html=True)
+    note("Net results include the configured fees. They exclude costs this calculator does "
+         "not model: slippage, funding and spread.", warn=True)
+
+    scenario_rows = "".join(
+        row(label, signed(amount), tone_of(amount)) for label, amount in r["scenarios"])
+    if r["fees_all_hit"] > 0:
+        scenario_rows += row("Fees if all targets hit", money(r["fees_all_hit"]))
+    if r["breakeven"] is not None:
+        label = ("Break-even win rate" if len(r["stages"]) == 1
+                 else "Break-even win rate (best case)")
+        scenario_rows += row(label, f"{r['breakeven']:.1f}%")
+    st.markdown(card("<div class='rhead'>If price does this</div>" + scenario_rows),
+                unsafe_allow_html=True)
+    if len(r["stages"]) > 1:
+        st.caption("Best case assumes every win reaches all targets. Partial exits make "
+                   "the real figure higher. Measure it from your logged trades.")
+
+    if daily_limit is not None:
+        st.markdown(card(
+            "<div class='rhead'>Daily limit</div>"
+            + row("Daily limit", money(daily_limit))
+            + row("Lost today so far", money(loss_today))
+            + row("If this stops out", money(loss_today + r["actual_loss"]))
+            + row("Stop-outs that fit today", str(r["stopouts_to_limit"]))),
+            unsafe_allow_html=True)
+
+    # ---- E. liquidation ----
+    if uses_leverage:
+        sec("Liquidation estimate")
+        if r["liquidation"] is not None:
+            liq_rows = row("Estimated liquidation price — simplified margin model",
+                           fmt_price(r["liquidation"], dp), "warnc")
+            if r["liq_tier"] is not None:
+                liq_rows += row("Maintenance rate used (your tier table)",
+                                f"{r['liq_tier'][1] * 100:g}%")
+            liq_rows += row("Stop-loss price", fmt_price(stop, dp))
+            st.markdown(card(liq_rows), unsafe_allow_html=True)
+        elif r["liq_note"]:
+            note(esc(r["liq_note"]), warn=True)
+        note("Actual exchange liquidation may differ due to maintenance-margin tiers, mark "
+             "price, fees and exchange-specific margin rules. Confirm it on the order "
+             "ticket before entering.", warn=True)
+
+    # ---- warnings ----
+    if len(r["stages"]) > 1 and r["move_sl_to_be"]:
+        st.info("Reminder: when TP1 fills, move your stop to entry.")
+    if risk_pct > 5:
+        st.warning("Risk above 5% per trade is dangerous.")
+    if r["size"] <= 0 and r["margin_status"] != "insufficient":
+        st.warning("Minimum size is bigger than your risk. Widen the risk or skip this trade.")
+    elif r["size"] > 0 and not r["margin_capped"] and r["size"] < r["size_exact"] * 0.9:
+        st.warning("Size was rounded down a lot, so your real risk is below plan.")
+    if r["liq_before_stop"]:
+        st.warning("Estimated liquidation is at or before your stop. "
+                   "You could be liquidated before the stop hits. Lower the leverage.")
+    elif r["liq_gap"] is not None and r["liq_gap"] < LIQ_BUFFER_RATIO:
+        st.warning("Estimated liquidation sits very close beyond your stop. A fast move or a "
+                   "mark-price gap could liquidate you before the stop fills.")
+
+    # ---- READY FOR TRADE ENTRY ----
+    def grp(title, rows_html):
+        return f"<div class='rg'>{title}</div>{rows_html}"
+
+    trade_g = (row("Pair", esc(pair_label)) + row("Direction", r["direction"]))
+    if market_key == "6":
+        trade_g = row("Exchange", esc(platform)) + trade_g
+    if uses_leverage:
+        trade_g += row("Leverage", f"{leverage:g}×")
+        if market_key == "6":
+            trade_g += row("Margin mode", margin_mode.capitalize())
+    order_g = (row("Quantity", esc(qty_txt), "calc")
+               + row("Position notional", money(r["notional"]))
+               + row("Initial margin", money(r["initial_margin"]))
+               + row("Estimated opening fee", money(r["entry_fee"]))
+               + row("Estimated funds required", money(r["funds_required"])))
+    exits_g = (row("Entry", fmt_price(entry, dp)) + row("Stop loss", fmt_price(stop, dp), "neg")
+               + "".join(row(f"TP{i}<br><small>{s['actual_pct']:.1f}% = "
+                             f"{format_quantity(s['size'], qty_step, unit_label)}</small>",
+                             fmt_price(s["price"], dp), "pos")
+                         for i, s in enumerate(r["stages"], 1)))
+    risk_g = (row("Estimated stop-loss loss", signed(-r["actual_loss"]), "neg")
+              + "".join(row(f"TP{i} net profit", signed(s["profit"]), tone_of(s["profit"]))
+                        for i, s in enumerate(r["stages"], 1))
+              + row("Net RR", format_rr(r["net_rr"]), "calc"))
+    where_g = (f"<div class='note' style='margin:6px 0 0'>Quantity field: <b>{esc(qty_plain)}</b> "
+               f"{esc(unit_label)}. If the terminal asks for order <b>value</b> in {ccy}, enter "
+               f"<b>{r['notional']:,.2f}</b> (position notional). If it asks for <b>margin</b> "
+               f"or <b>cost</b>, enter <b>{r['initial_margin']:,.2f}</b> (initial margin). "
+               "Check the field label first.</div>")
+    st.markdown(
+        "<div class='ready'><div class='rt2'>READY FOR TRADE ENTRY</div>"
+        + grp("Trade", trade_g) + grp("Order", order_g) + grp("Entry and exits", exits_g)
+        + grp("Risk", risk_g) + grp("Which value goes where", where_g) + "</div>",
+        unsafe_allow_html=True)
+    render_copy_buttons(summary, qty_plain)
+    with st.expander("Show trade details as text"):
+        st.code(summary, language=None)
+    st.caption("Spread, funding and slippage are not included.")
+
+
 # ------------------------------ page header and market ------------------------------
 header_slot = st.empty()
 market_key = st.selectbox("Market", list(MARKETS), format_func=lambda k: SHORT_NAMES[k],
                           key="market")
 market = MARKETS[market_key]
 ccy = market["ccy"]
+
+tp_errs = []
+direction_msg = None
 
 # ---- Account & Risk ----
 with st.container(border=True):
@@ -310,8 +594,9 @@ with st.container(border=True):
 
     t0, t1 = st.columns(2)
     with t0:
+        st.session_state.setdefault(f"pair_{market_key}", PAIR_DEFAULT[market_key])
         pair_text = st.text_input("Symbol" if market_key == "7" else "Trading Pair",
-                                  value=PAIR_DEFAULT[market_key], key=f"pair_{market_key}")
+                                  key=f"pair_{market_key}")
         hint("Example: BTCUSDT. Used for labels and the copy summary only.")
     with t1:
         direction_choice = st.radio("Direction", ["Auto", "LONG", "SHORT"], horizontal=True,
@@ -347,10 +632,11 @@ with st.container(border=True):
                 unsafe_allow_html=True)
             if direction_choice != "Auto" and (direction_choice == "LONG") != long_trade:
                 direction_conflict = True
-                st.error(f"You chose {direction_choice}, but a stop-loss "
-                         f"{'below' if long_trade else 'above'} entry makes this a "
-                         f"{'LONG' if long_trade else 'SHORT'}. "
-                         "Check your direction and stop-loss price.")
+                direction_msg = (f"You chose {direction_choice}, but a stop-loss "
+                                 f"{'below' if long_trade else 'above'} entry makes this a "
+                                 f"{'LONG' if long_trade else 'SHORT'}. "
+                                 "Check your direction and stop-loss price.")
+                st.error(direction_msg)
 
     leverage = None
     margin_mode = "isolated"
@@ -481,6 +767,7 @@ with st.container(border=True):
             price, err = parse_number(text, f"TP{i}")
             if err:
                 st.error(err)
+                tp_errs.append((i, err))
             if price is not None:
                 tp_dp = max(tp_dp, decimals_of(text.strip().replace(",", "")))
         else:
@@ -500,9 +787,9 @@ with st.container(border=True):
                        f"  |  {multiple:.2f}R  (1:{multiple:.2f})")
         target_prices.append(price)
         if i < count:
+            st.session_state.setdefault(f"tp{i}_pct_{count}", split_defaults[i - 1])
             pct = st.number_input(f"% of position to close at TP{i}", min_value=0.0,
-                                  max_value=100.0, value=split_defaults[i - 1], step=5.0,
-                                  key=f"tp{i}_pct_{count}")
+                                  max_value=100.0, step=5.0, key=f"tp{i}_pct_{count}")
             target_pcts.append(pct)
 
     allocated = sum(target_pcts)
@@ -518,284 +805,127 @@ with st.container(border=True):
     if count > 1:
         move_be = st.toggle("Move stop to entry after TP1", value=True, key="move_be")
 
-# ------------------------------ results ------------------------------
-st.markdown("<div class='rtitle'>Results</div>", unsafe_allow_html=True)
+# ------------------------------ actions: CALCULATE TRADE / CLEAR TRADE ------------------------------
+b1, b2 = st.columns([3, 2])
+with b1:
+    calc_clicked = st.button("CALCULATE TRADE", type="primary", key="calc_btn", **stretch_kwargs())
+with b2:
+    st.button("CLEAR TRADE", key="clear_btn", on_click=clear_trade, **stretch_kwargs())
 
-missing = []
-if balance is None:
-    missing.append("account balance")
-if entry is None:
-    missing.append("entry price")
-if stop is None:
-    missing.append("stop-loss price")
-if uses_leverage and leverage is None:
-    missing.append("leverage")
-if market["quote"] in ("cross_direct", "cross_inverse") and conv_rate is None:
-    missing.append("conversion rate")
-if use_limits and limit_mode == "Prop firm" and firm is None:
-    missing.append("prop firm daily limit")
-for index, price in enumerate(target_prices, 1):
-    if price is None:
-        missing.append(f"TP{index}")
+# Everything that feeds the calculation. Compared with the value stored at calculation time.
+inputs_sig = (market_key, platform, is_spot, balance, risk_pct, loss_today, use_limits,
+              limit_mode, firm, max_risk, daily_limit, (pair_text or "").strip(),
+              direction_choice, entry_text.strip(), stop_text.strip(), leverage, margin_mode,
+              conv_rate, fee_entry, fee_tp, fee_stop, fee_lot, qty_step, qty_min, avail_in,
+              cap_margin, mmr_pct, tuple(tiers) if tiers else None, count,
+              tuple(target_prices), tuple(target_pcts), move_be)
 
-if missing:
-    st.info("Still needed: " + ", ".join(missing) + ".")
-elif entry == stop or last_pct <= 0 or tiers_err or direction_conflict:
-    st.info("Fix the highlighted fields above.")
-else:
-    fees = {"entry_pct": fee_entry, "tp_pct": fee_tp, "stop_pct": fee_stop, "per_lot": fee_lot}
-    priced_market = {**pmarket, "fees": fees, "step": qty_step, "min_size": qty_min,
-                     "leveraged": uses_leverage, "spot": is_spot}
-    targets = list(zip(target_prices, target_pcts))
-    try:
-        r = calculate(priced_market, balance, risk_pct, entry, stop, targets,
-                      conv_rate, float(leverage or 1), max_risk, daily_limit, loss_today,
-                      move_be, mmr_pct / 100.0,
-                      available_margin=avail_in, cap_to_margin=cap_margin, liq_tiers=tiers,
-                      direction=None if direction_choice == "Auto" else direction_choice,
-                      margin_mode=margin_mode)
-    except ValueError as error:
-        st.error(str(error))
+if calc_clicked:
+    errors = [e for e in (entry_err, stop_err) if e] + [msg for _, msg in tp_errs]
+    if entry is not None and stop is not None and entry == stop:
+        errors.append("Entry and stop loss cannot be the same price.")
+    if count > 1 and last_pct <= 0:
+        errors.append("Allocations must leave something for the last target.")
+    if tiers_err:
+        errors.append(tiers_err)
+    if direction_msg:
+        errors.append(direction_msg)
+    tp_err_idx = {i for i, _ in tp_errs}
+    missing = []
+    if balance is None:
+        missing.append("account balance")
+    if entry is None and not entry_err:
+        missing.append("entry price")
+    if stop is None and not stop_err:
+        missing.append("stop-loss price")
+    if uses_leverage and leverage is None:
+        missing.append("leverage")
+    if market["quote"] in ("cross_direct", "cross_inverse") and conv_rate is None:
+        missing.append("conversion rate")
+    if use_limits and limit_mode == "Prop firm" and firm is None:
+        missing.append("prop firm daily loss limit")
+    for index, price in enumerate(target_prices, 1):
+        if price is None and index not in tp_err_idx:
+            missing.append(f"TP{index}")
+
+    had_previous = st.session_state.get("calc") is not None
+    st.session_state["calc"] = None  # a failed calculation never leaves old numbers on screen
+    st.session_state["calc_issue"] = None
+    if errors or missing:
+        st.session_state["calc_issue"] = {"errors": errors, "missing": missing,
+                                          "cleared": had_previous}
     else:
-        dp = max(decimals_of(entry_text.strip().replace(",", "")),
-                 decimals_of(stop_text.strip().replace(",", "")), tp_dp)
-        pair_label = (pair_text or "").strip().upper() or SHORT_NAMES[market_key]
-        unit_label = base_asset_from_pair(pair_label) if market_key == "6" else market["unit"]
-        qty_txt = format_quantity(r["size"], qty_step, unit_label)
-        tag = "long" if r["direction"] == "LONG" else "short"
-        loss_pct = r["actual_loss"] / balance * 100
-
-        # ---- summary cards ----
-        st.markdown(
-            "<div class='grid'>"
-            + mcard("Position Quantity", qty_txt, esc(r["direction"]), "calc", emph=True)
-            + mcard("Required Margin", money(r["initial_margin"]),
-                    f"funds required {money(r['funds_required'])}")
-            + mcard("Position Notional", money(r["notional"]))
-            + mcard("Actual Risk", signed(-r["actual_loss"]), f"{loss_pct:.2f}% of account", "neg")
-            + mcard("Expected Net Profit", signed(r["net_profit"]), "all targets hit",
-                    tone_of(r["net_profit"]))
-            + mcard("Net RR", format_rr(r["net_rr"]), f"gross {format_rr(r['gross_rr'])}")
-            + "</div>", unsafe_allow_html=True)
-
-        if r["planned_risk"] - r["dollar_risk"] > 0.005:
-            st.info(f"Risk reduced from {money(r['planned_risk'])} to "
-                    f"{money(r['dollar_risk'])} by: " + "; ".join(r["capped_by"]) + ".")
-        if r["margin_status"] == "insufficient":
-            st.error(r["margin_note"])
-        elif r["margin_status"] in ("capped", "over"):
-            st.warning(r["margin_note"])
-
-        # ---- A. trade overview ----
-        sec("Trade overview")
-        hero_text = (f"This is the calculated {esc(unit_label)} quantity to enter in the "
-                     "trading terminal." if market_key == "6"
-                     else f"This is the calculated size ({esc(unit_label)}) to enter in the "
-                          "trading terminal.")
-        st.markdown(f"<div class='hero'><div class='hl'>Quantity to enter</div>"
-                    f"<div class='hv'>{esc(qty_txt)}</div><div class='hs'>{hero_text}</div></div>",
-                    unsafe_allow_html=True)
-        overview = (row("Trading pair", esc(pair_label))
-                    + row("Direction", f"<span class='tag {tag}'>{r['direction']}</span>"))
-        if uses_leverage:
-            overview += row("Leverage", f"{leverage:g}×")
+        fees = {"entry_pct": fee_entry, "tp_pct": fee_tp, "stop_pct": fee_stop,
+                "per_lot": fee_lot}
+        priced_market = {**pmarket, "fees": fees, "step": qty_step, "min_size": qty_min,
+                         "leveraged": uses_leverage, "spot": is_spot}
+        targets = list(zip(target_prices, target_pcts))
+        try:
+            r = calculate(priced_market, balance, risk_pct, entry, stop, targets,
+                          conv_rate, float(leverage or 1), max_risk, daily_limit, loss_today,
+                          move_be, mmr_pct / 100.0,
+                          available_margin=avail_in, cap_to_margin=cap_margin, liq_tiers=tiers,
+                          direction=None if direction_choice == "Auto" else direction_choice,
+                          margin_mode=margin_mode)
+        except ValueError as error:
+            st.session_state["calc_issue"] = {"errors": [str(error)], "missing": [],
+                                              "cleared": had_previous}
+        else:
+            dp = max(decimals_of(entry_text.strip().replace(",", "")),
+                     decimals_of(stop_text.strip().replace(",", "")), tp_dp)
+            pair_label = (pair_text or "").strip().upper() or SHORT_NAMES[market_key]
+            unit_label = (base_asset_from_pair((pair_text or "").strip())
+                          if market_key == "6" else market["unit"])
+            ctx_notes = []
             if market_key == "6":
-                overview += row("Margin mode", margin_mode.capitalize())
-        elif is_spot:
-            overview += row("Leverage", "None (spot)")
-        overview += (row("Final position quantity", esc(qty_txt), "calc")
-                     + row("Position notional", money(r["notional"]))
-                     + row("Required initial margin", money(r["initial_margin"])))
-        st.markdown(card(overview), unsafe_allow_html=True)
+                ctx_notes.append(f"Quantity step {qty_step:g} and minimum {qty_min:g} are "
+                                 "user-entered settings, not verified for the exchange. "
+                                 "Confirm them in the terminal.")
+                if platform == "Bitfunded":
+                    ctx_notes.append("Bitfunded order-entry fields, quantity precision and "
+                                     "margin mode support were not verified from official "
+                                     "documentation.")
+            ctx = {"exchange": platform if market_key == "6" else None,
+                   "pair": (pair_text or "").strip().upper() or None,
+                   "margin_mode": margin_mode.capitalize() if market_key == "6"
+                   and uses_leverage else None,
+                   "leverage": float(leverage) if uses_leverage else None,
+                   "unit_label": unit_label, "ccy": ccy, "dp": dp, "step": qty_step,
+                   "notes": ctx_notes}
+            st.session_state["calc"] = {
+                "r": r, "ccy": ccy, "market_key": market_key, "platform": platform,
+                "is_spot": is_spot, "uses_leverage": uses_leverage, "leverage": leverage,
+                "margin_mode": margin_mode, "qty_step": qty_step, "unit_label": unit_label,
+                "pair_label": pair_label, "dp": dp, "entry": entry, "stop": stop,
+                "balance": balance, "risk_pct": risk_pct, "daily_limit": daily_limit,
+                "loss_today": loss_today, "avail_supplied": avail_in is not None,
+                "summary": trade_summary_text(r, ctx),
+                "qty_plain": quantity_plain(r["size"], qty_step),
+                "sig": inputs_sig,
+            }
 
-        # ---- B. margin and capital ----
-        sec("Margin &amp; capital requirement")
-        status_text, status_tone = {
-            "ok": ("Feasible", "pos"),
-            "capped": ("Size reduced to fit margin", "warnc"),
-            "insufficient": ("Not feasible", "neg"),
-            "over": ("Exceeds available margin", "neg"),
-        }[r["margin_status"]]
-        supplied = avail_in is not None
-        capital = (row("Position notional", money(r["notional"]))
-                   + row("Initial margin required", money(r["initial_margin"]))
-                   + row("Estimated opening fee", money(r["entry_fee"]))
-                   + row("Estimated total funds required", money(r["funds_required"]), "calc")
-                   + row("Available margin" + ("" if supplied else " (account balance)"),
-                         money(r["available_margin"]))
-                   + row("Margin feasibility", status_text, status_tone))
-        st.markdown(card(capital), unsafe_allow_html=True)
-        limiting = ("Risk-based quantity: "
-                    f"<b>{format_quantity(r['risk_based_size'], qty_step, unit_label)}</b> · "
-                    "Margin-based quantity: <b>"
-                    + (format_quantity(r["margin_based_size"], qty_step, unit_label)
-                       if r["margin_based_size"] is not None else "n/a")
-                    + f"</b> · Final: <b>{esc(qty_txt)}</b>")
-        note(limiting)
-        note("<b>Initial margin:</b> estimated capital required to support the position at "
-             "your selected leverage.<br><b>Estimated funds required:</b> initial margin plus "
-             "estimated opening fee. This is not necessarily the exact amount the exchange "
-             "will reserve.")
-        with st.expander("What do these terms mean?"):
-            st.markdown(
-                "- **Account balance:** funds available in the trading account.\n"
-                "- **Position notional:** total market exposure (quantity × entry price).\n"
-                "- **Initial margin:** capital allocated to support the position "
-                "(notional ÷ leverage).\n"
-                "- **Opening fee:** estimated cost of opening the position.\n"
-                "- **Estimated funds required:** initial margin plus opening fee.\n\n"
-                "Margin is not the position size. Enter the quantity shown above, not the "
-                "margin, unless the terminal field asks for margin.")
-
-        # ---- C. entry and exit levels ----
-        sec("Entry &amp; exit levels")
-        levels = (row("Direction", f"<span class='tag {tag}'>{r['direction']}</span>")
-                  + row("Planned entry", fmt_price(entry, dp))
-                  + row("Stop-loss", fmt_price(stop, dp), "neg"))
-        for i, s in enumerate(r["stages"], 1):
-            levels += row(
-                f"TP{i}<br><small>requested {s['req_pct']:g}% | actual {s['actual_pct']:.1f}% = "
-                f"{format_quantity(s['size'], qty_step, unit_label)}</small>",
-                fmt_price(s["price"], dp), "pos")
-        st.markdown(card(levels), unsafe_allow_html=True)
-        shifts = [f"TP{i} {s['req_pct']:g}% to {s['actual_pct']:.1f}%"
-                  for i, s in enumerate(r["stages"], 1)
-                  if r["size"] > 0 and abs(s["actual_pct"] - s["req_pct"]) > 5]
-        if shifts:
-            st.warning("Quantity rounding changed your TP split: " + "; ".join(shifts) + ".")
-
-        # ---- D. risk and reward ----
-        sec("Risk &amp; reward analysis")
-        risk_rows = (row("Planned risk", money(r["dollar_risk"]))
-                     + row("Actual estimated stop-loss loss", signed(-r["actual_loss"]), "neg")
-                     + row("Expected gross profit", signed(r["gross_profit"]),
-                           tone_of(r["gross_profit"]))
-                     + row("Expected net profit", signed(r["net_profit"]), tone_of(r["net_profit"]))
-                     + row("Price-based RR", format_rr(r["price_rr"]))
-                     + row("Gross RR", format_rr(r["gross_rr"]))
-                     + row("Net RR", format_rr(r["net_rr"]), "calc"))
-        st.markdown(card(risk_rows), unsafe_allow_html=True)
-        target_rows = "".join(
-            row(f"TP{i}<br><small>{s['r']:.2f}R gross | {s['net_r']:.2f}R net</small>",
-                signed(s["profit"]), tone_of(s["profit"]))
-            for i, s in enumerate(r["stages"], 1))
-        st.markdown(card("<div class='rhead'>Each target (net of fees)</div>" + target_rows),
-                    unsafe_allow_html=True)
-        note("Net results include the configured fees. They exclude costs this calculator does "
-             "not model: slippage, funding and spread.", warn=True)
-
-        scenario_rows = "".join(
-            row(label, signed(amount), tone_of(amount)) for label, amount in r["scenarios"])
-        if r["fees_all_hit"] > 0:
-            scenario_rows += row("Fees if all targets hit", money(r["fees_all_hit"]))
-        if r["breakeven"] is not None:
-            label = ("Break-even win rate" if len(r["stages"]) == 1
-                     else "Break-even win rate (best case)")
-            scenario_rows += row(label, f"{r['breakeven']:.1f}%")
-        st.markdown(card("<div class='rhead'>If price does this</div>" + scenario_rows),
-                    unsafe_allow_html=True)
-        if len(r["stages"]) > 1:
-            st.caption("Best case assumes every win reaches all targets. Partial exits make "
-                       "the real figure higher. Measure it from your logged trades.")
-
-        if daily_limit is not None:
-            st.markdown(card(
-                "<div class='rhead'>Daily limit</div>"
-                + row("Daily limit", money(daily_limit))
-                + row("Lost today so far", money(loss_today))
-                + row("If this stops out", money(loss_today + r["actual_loss"]))
-                + row("Stop-outs that fit today", str(r["stopouts_to_limit"]))),
-                unsafe_allow_html=True)
-
-        # ---- E. liquidation ----
-        if uses_leverage:
-            sec("Liquidation estimate")
-            if r["liquidation"] is not None:
-                liq_rows = row("Estimated liquidation price — simplified margin model",
-                               fmt_price(r["liquidation"], dp), "warnc")
-                if r["liq_tier"] is not None:
-                    liq_rows += row("Maintenance rate used (your tier table)",
-                                    f"{r['liq_tier'][1] * 100:g}%")
-                liq_rows += row("Stop-loss price", fmt_price(stop, dp))
-                st.markdown(card(liq_rows), unsafe_allow_html=True)
-            elif r["liq_note"]:
-                note(esc(r["liq_note"]), warn=True)
-            note("Actual exchange liquidation may differ due to maintenance-margin tiers, mark "
-                 "price, fees and exchange-specific margin rules. Confirm it on the order "
-                 "ticket before entering.", warn=True)
-
-        # ---- warnings ----
-        if len(r["stages"]) > 1 and r["move_sl_to_be"]:
-            st.info("Reminder: when TP1 fills, move your stop to entry.")
-        if risk_pct > 5:
-            st.warning("Risk above 5% per trade is dangerous.")
-        if r["size"] <= 0 and r["margin_status"] != "insufficient":
-            st.warning("Minimum size is bigger than your risk. Widen the risk or skip this trade.")
-        elif r["size"] > 0 and not r["margin_capped"] and r["size"] < r["size_exact"] * 0.9:
-            st.warning("Size was rounded down a lot, so your real risk is below plan.")
-        if r["liq_before_stop"]:
-            st.warning("Estimated liquidation is at or before your stop. "
-                       "You could be liquidated before the stop hits. Lower the leverage.")
-        elif r["liq_gap"] is not None and r["liq_gap"] < LIQ_BUFFER_RATIO:
-            st.warning("Estimated liquidation sits very close beyond your stop. A fast move or a "
-                       "mark-price gap could liquidate you before the stop fills.")
-
-        # ---- READY FOR TRADE ENTRY ----
-        ctx_notes = []
-        if market_key == "6":
-            ctx_notes.append(f"Quantity step {qty_step:g} and minimum {qty_min:g} are "
-                             "user-entered settings, not verified for the exchange. "
-                             "Confirm them in the terminal.")
-            if platform == "Bitfunded":
-                ctx_notes.append("Bitfunded order-entry fields, quantity precision and margin "
-                                 "mode support were not verified from official documentation.")
-        ctx = {"exchange": platform if market_key == "6" else None,
-               "pair": pair_label, "margin_mode": margin_mode.capitalize() if market_key == "6"
-               and uses_leverage else None,
-               "leverage": float(leverage) if uses_leverage else None,
-               "unit_label": unit_label, "ccy": ccy, "dp": dp, "step": qty_step,
-               "notes": ctx_notes}
-        summary = trade_summary_text(r, ctx)
-        qty_plain = quantity_plain(r["size"], qty_step)
-
-        def grp(title, rows_html):
-            return f"<div class='rg'>{title}</div>{rows_html}"
-
-        trade_g = (row("Pair", esc(pair_label)) + row("Direction", r["direction"]))
-        if market_key == "6":
-            trade_g = row("Exchange", esc(platform)) + trade_g
-        if uses_leverage:
-            trade_g += row("Leverage", f"{leverage:g}×")
-            if market_key == "6":
-                trade_g += row("Margin mode", margin_mode.capitalize())
-        order_g = (row("Quantity", esc(qty_txt), "calc")
-                   + row("Position notional", money(r["notional"]))
-                   + row("Initial margin", money(r["initial_margin"]))
-                   + row("Estimated opening fee", money(r["entry_fee"]))
-                   + row("Estimated funds required", money(r["funds_required"])))
-        exits_g = (row("Entry", fmt_price(entry, dp)) + row("Stop loss", fmt_price(stop, dp), "neg")
-                   + "".join(row(f"TP{i}<br><small>{s['actual_pct']:.1f}% = "
-                                 f"{format_quantity(s['size'], qty_step, unit_label)}</small>",
-                                 fmt_price(s["price"], dp), "pos")
-                             for i, s in enumerate(r["stages"], 1)))
-        risk_g = (row("Estimated stop-loss loss", signed(-r["actual_loss"]), "neg")
-                  + "".join(row(f"TP{i} net profit", signed(s["profit"]), tone_of(s["profit"]))
-                            for i, s in enumerate(r["stages"], 1))
-                  + row("Net RR", format_rr(r["net_rr"]), "calc"))
-        where_g = (f"<div class='note' style='margin:6px 0 0'>Quantity field: <b>{esc(qty_plain)}</b> "
-                   f"{esc(unit_label)}. If the terminal asks for order <b>value</b> in {ccy}, enter "
-                   f"<b>{r['notional']:,.2f}</b> (position notional). If it asks for <b>margin</b> "
-                   f"or <b>cost</b>, enter <b>{r['initial_margin']:,.2f}</b> (initial margin). "
-                   "Check the field label first.</div>")
-        st.markdown(
-            "<div class='ready'><div class='rt2'>READY FOR TRADE ENTRY</div>"
-            + grp("Trade", trade_g) + grp("Order", order_g) + grp("Entry and exits", exits_g)
-            + grp("Risk", risk_g) + grp("Which value goes where", where_g) + "</div>",
-            unsafe_allow_html=True)
-        render_copy_buttons(summary, qty_plain)
-        with st.expander("Show trade details as text"):
-            st.code(summary, language=None)
-        st.caption("Spread, funding and slippage are not included.")
+# ------------------------------ results: drawn from the stored calculation ------------------------------
+st.markdown("<div class='rtitle'>Results</div>", unsafe_allow_html=True)
+issue = st.session_state.get("calc_issue")
+snap = st.session_state.get("calc")
+if issue:
+    items = list(issue["errors"])
+    if issue["missing"]:
+        items.append("Still needed: " + ", ".join(issue["missing"]) + ".")
+    st.error("Please fix the following before calculating:\n\n"
+             + "\n".join(f"- {item}" for item in items))
+    if issue["cleared"]:
+        st.caption("Your previous results were cleared because this calculation was not valid.")
+elif snap is None:
+    st.info("Fill in the trade inputs and press CALCULATE TRADE.")
+else:
+    if snap["sig"] != inputs_sig:
+        st.warning("Inputs have changed since your last successful calculation, so the results "
+                   "below are out of date. Press CALCULATE TRADE to recalculate.")
+    else:
+        st.info("These results are from your last successful calculation. If you change any "
+                "input, press CALCULATE TRADE again to update them.")
+    render_results(snap)
 
 # Numeric keyboard on Android for the price boxes only.
 if hasattr(st, "iframe"):
